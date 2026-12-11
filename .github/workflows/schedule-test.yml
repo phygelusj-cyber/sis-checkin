@@ -1,0 +1,29 @@
+
+name: Schedule Trigger Test
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show schedule information
+        run: |
+          echo "================================"
+          echo "SCHEDULE TRIGGER TEST"
+          echo "================================"
+          echo "Current UTC time:"
+          date -u
+          echo "Trigger event:"
+          echo "${{ github.event_name }}"
+          echo "Scheduled cron:"
+          echo "${{ github.event.schedule }}"
+          echo "Branch:"
+          echo "${{ github.ref }}"
+          echo "================================"
