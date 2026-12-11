@@ -1,0 +1,10 @@
+.env*
+*.pkl
+totp_test.py
+*.log
+*.html
+*.html.txt
+__pycache__/
+*.pyc
+checkin.py.txt
+checkin-yml.txt

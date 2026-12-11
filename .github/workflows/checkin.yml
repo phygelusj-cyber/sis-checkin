@@ -1,0 +1,64 @@
+name: SIS checkin
+
+on:
+  schedule:
+    - cron: '30 15 * * *'   # 北京 23:30 预登录全部账号 → 等 0 点首签
+    - cron: '10 16 * * *'   # 北京 00:10 首签兜底
+    - cron: '10 21 * * *'   # 北京 05:10 第2卡
+    - cron: '40 22 * * *'   # 北京 06:40 第2卡冗余
+    - cron: '10 0 * * *'    # 北京 08:10 第2卡冗余
+    - cron: '0 3 * * *'     # 北京 11:00 第3卡
+    - cron: '30 4 * * *'    # 北京 12:30 第3卡冗余
+    - cron: '0 8 * * *'     # 北京 16:00 第3卡兜底
+  workflow_dispatch:
+
+concurrency:
+  group: sis-checkin
+  cancel-in-progress: false
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SIS_AT_MIDNIGHT: ${{ github.event.schedule == '30 15 * * *' && '1' || '0' }}
+      RUN_LABEL: >-
+        ${{ github.event.schedule == '30 15 * * *' && '首签(23:30预登录等0点)' ||
+        github.event.schedule == '10 16 * * *' && '首签兜底(00:10)' ||
+        github.event.schedule == '10 21 * * *' && '第2卡-窗口1(05:10)' ||
+        github.event.schedule == '40 22 * * *' && '第2卡-窗口2(06:40)' ||
+        github.event.schedule == '10 0 * * *' && '第2卡-窗口3(08:10)' ||
+        github.event.schedule == '0 3 * * *' && '第3卡-窗口1(11:00)' ||
+        github.event.schedule == '30 4 * * *' && '第3卡-窗口2(12:30)' ||
+        github.event.schedule == '0 8 * * *' && '第3卡-窗口3(16:00)' ||
+        '手动测试' }}
+      DEBUG: '0'
+      SIS_USER_1: ${{ secrets.SIS_USER_1 }}
+      SIS_PASS_1: ${{ secrets.SIS_PASS_1 }}
+      SIS_QUESTION_1: ${{ secrets.SIS_QUESTION_1 }}
+      SIS_ANSWER_1: ${{ secrets.SIS_ANSWER_1 }}
+      SIS_TOTP_1: ${{ secrets.SIS_TOTP_1 }}
+      SIS_USER_2: ${{ secrets.SIS_USER_2 }}
+      SIS_PASS_2: ${{ secrets.SIS_PASS_2 }}
+      SIS_QUESTION_2: ${{ secrets.SIS_QUESTION_2 }}
+      SIS_ANSWER_2: ${{ secrets.SIS_ANSWER_2 }}
+      SIS_TOTP_2: ${{ secrets.SIS_TOTP_2 }}
+      SIS_USER_3: ${{ secrets.SIS_USER_3 }}
+      SIS_PASS_3: ${{ secrets.SIS_PASS_3 }}
+      SIS_QUESTION_3: ${{ secrets.SIS_QUESTION_3 }}
+      SIS_ANSWER_3: ${{ secrets.SIS_ANSWER_3 }}
+      SIS_TOTP_3: ${{ secrets.SIS_TOTP_3 }}
+      SIS_USER_4: ${{ secrets.SIS_USER_4 }}
+      SIS_PASS_4: ${{ secrets.SIS_PASS_4 }}
+      SIS_QUESTION_4: ${{ secrets.SIS_QUESTION_4 }}
+      SIS_ANSWER_4: ${{ secrets.SIS_ANSWER_4 }}
+      SIS_TOTP_4: ${{ secrets.SIS_TOTP_4 }}
+      SIS_PROXY: ${{ secrets.SIS_PROXY }}
+      WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pyotp
+      - run: python checkin.py
