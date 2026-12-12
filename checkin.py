@@ -246,7 +246,9 @@ def bj_seconds(offset=0.0):
 
 def wait_for_midnight(server_offset=0.0):
     bj_now = bj_seconds(server_offset)
-    if bj_now <= 60 * 60:
+    # 首签预登录任务可能被 GitHub 延迟到凌晨较晚时段才启动；
+    # 只要仍在当天上午，就直接首签，避免误等到次日 0 点。
+    if bj_now <= 12 * 60 * 60:
         log(f"北京时间已过 0 点 {bj_now // 60} 分钟, 直接打卡")
         return
     wait = 86400 - bj_now + 2 + random.uniform(0, 2)
@@ -815,7 +817,22 @@ def main():
 
     title, content = build_report(results, mode)
     logger.info("推送内容:\n" + content)
-    push_notify(title, content)
+
+    # 定时补签经常会因未满 5 小时或当天已完成而正常跳过；
+    # 这类无操作轮次不推送，避免增加重试频率后产生大量重复通知。
+    notify_needed = any(
+        r["login"].startswith("失败")
+        or r["punch"].startswith("失败")
+        or (r["punch"].startswith("第") and "打卡成功" in r["punch"])
+        or r["staff"].startswith("失败")
+        or r["staff"].startswith("签到成功:")
+        or r["staff"].startswith("异常跳过:")
+        for r in results
+    )
+    if notify_needed:
+        push_notify(title, content)
+    else:
+        logger.info("本轮无新签到或异常，仅检查后跳过，不发送推送")
 
     failed = [r["user"] for r in results
               if r["login"].startswith("失败")
