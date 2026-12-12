@@ -246,10 +246,12 @@ def bj_seconds(offset=0.0):
 
 def wait_for_midnight(server_offset=0.0):
     bj_now = bj_seconds(server_offset)
-    # 首签预登录任务可能被 GitHub 延迟到凌晨较晚时段才启动；
-    # 只要仍在当天上午，就直接首签，避免误等到次日 0 点。
-    if bj_now <= 12 * 60 * 60:
-        log(f"北京时间已过 0 点 {bj_now // 60} 分钟, 直接打卡")
+    # 首签预登录任务的计划触发时刻是当天 23:30：
+    # 若任务仍在 23 点执行，则等待即将到来的 0 点；
+    # 若已跨过 0 点才被 GitHub 延迟启动，则立即尝试当天首签，
+    # 不要错误地再等待将近 24 小时。
+    if bj_now < 23 * 60 * 60:
+        log(f"首签任务延迟启动；当前北京时间已过 0 点 {bj_now // 60} 分钟，直接尝试打卡")
         return
     wait = 86400 - bj_now + 2 + random.uniform(0, 2)
     log(f"首签: 距北京时间 0 点还有 {int(wait // 3600)} 小时 {int(wait % 3600 // 60)} 分, "
