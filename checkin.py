@@ -34,6 +34,14 @@ _NET_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
 if CURL_ERROR:
     _NET_ERRORS = _NET_ERRORS + (CURL_ERROR,)
 
+# ── playwright: 无头浏览器执行 WAF 的 JS 安全验证挑战 ──
+HAVE_PLAYWRIGHT = False
+try:
+    from playwright.sync_api import sync_playwright
+    HAVE_PLAYWRIGHT = True
+except Exception:
+    pass
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BJ_OFFSET = 8 * 3600  # 北京时间 = UTC+8
 IS_LOCAL = os.environ.get("GITHUB_ACTIONS", "").lower() != "true"
@@ -173,6 +181,14 @@ UA_LIST = [
 ]
 
 FORM_RE = re.compile(r"<form\b[^>]*>.*?</form>", re.S | re.I)
+
+# WAF 安全验证挑战页特征(UTF-8 页面被 GBK 解码后 JS 关键字仍可匹配)
+CHALLENGE_MARKERS = ("安全验证", "checking your browser", "please enable javascript", "0x428a2f98")
+
+
+def looks_like_challenge(text):
+    tl = (text or "").lower()
+    return any(m.lower() in tl for m in CHALLENGE_MARKERS)
 
 
 def attr(tag, name):
@@ -363,6 +379,7 @@ class Client:
         self.totp_secret = acct["totp"]
         self.server_offset = 0.0
         self._offset_logged = False
+        self._in_challenge = False
         if HAVE_CFFI:
             self.s = cffi_requests.Session(impersonate="chrome")
             log(f"[{self.user}] HTTP层: curl_cffi Chrome指纹模拟 ✓")
@@ -392,6 +409,56 @@ class Client:
             out[k] = v
         return out
 
+    def _pass_challenge(self, url):
+        """启动无头 Chromium 执行 WAF 的 JS 挑战, 把通过后的 cookies 灌回本会话"""
+        if not HAVE_PLAYWRIGHT:
+            logger.error("检测到安全验证挑战, 但 yml 未安装 playwright, 无法自动过盾")
+            return False
+        log("检测到 JS 安全验证(盾), 启动无头浏览器自动过盾 ...")
+        passed = False
+        cookies = []
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+                ctx = browser.new_context(user_agent=UA_LIST[0], locale="zh-CN")
+                page = ctx.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                deadline = time.time() + 45
+                while time.time() < deadline:
+                    try:
+                        html = page.content()
+                    except Exception:
+                        html = ""
+                    if html and not looks_like_challenge(html):
+                        passed = True
+                        break
+                    # 部分盾需要点击「继续/点击」按钮才放行
+                    try:
+                        btn = page.query_selector("button")
+                        if btn and btn.is_visible():
+                            t = (btn.inner_text() or "").strip()
+                            if t and any(k in t for k in ("继续", "点击", "click", "验证")):
+                                btn.click()
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(1000)
+                cookies = ctx.cookies()
+                browser.close()
+        except Exception as e:
+            logger.error(f"浏览器过盾异常: {type(e).__name__}: {e}")
+            return False
+        for ck in cookies:
+            try:
+                self.s.cookies.set(ck.get("name"), ck.get("value"),
+                                   domain=ck.get("domain"), path=ck.get("path"))
+            except Exception:
+                try:
+                    self.s.cookies.set(ck.get("name"), ck.get("value"))
+                except Exception:
+                    pass
+        log(f"浏览器过盾{'成功' if passed else '未确认'}, 获取 {len(cookies)} 个 cookies")
+        return passed and len(cookies) > 0
+
     def _request(self, method, path, data=None, extra_headers=None):
         url = self._url(path)
         last = None
@@ -420,7 +487,18 @@ class Client:
                         pass
                 if r.status_code in (403, 503):
                     raise RuntimeError(f"HTTP {r.status_code} 可能被盾拦截: {url}")
-                return r, gbk_text(r.content)
+                text = gbk_text(r.content)
+                # 命中 WAF JS 挑战页 -> 用无头浏览器过盾后重试
+                if looks_like_challenge(text) and not self._in_challenge:
+                    self._in_challenge = True
+                    try:
+                        solved = self._pass_challenge(url)
+                    finally:
+                        self._in_challenge = False
+                    if solved:
+                        log("已通过安全验证, 重试原请求 ...")
+                        continue
+                return r, text
             except _NET_ERRORS as e:
                 last = e
                 logger.warning(f"网络异常(第 {attempt} 次): {type(e).__name__}: {e}")
@@ -484,12 +562,16 @@ class Client:
         fh = find_formhash(text)
         if not fh:
             raw = gbk_text(r.content)
+            if looks_like_challenge(raw):
+                logger.error(f"[{self.user}] 盾仍未通过, 挑战页完整内容({len(r.content)}字节):")
+                logger.error(raw[:3000])
+                raise RuntimeError("JS 安全验证未通过(浏览器过盾失败)")
             m_title = re.search(r"<title>(.*?)</title>", raw, re.I | re.S)
             title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:120] if m_title else "(无标题)"
-            head = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw))[:400]
             logger.error(f"[{self.user}] 登录页异常诊断: HTTP {r.status_code}, "
                          f"{len(r.content)} 字节, 标题[{title}]")
-            logger.error(f"[{self.user}] 响应开头: {head}")
+            logger.error(f"[{self.user}] 响应完整内容({len(r.content)}字节):")
+            logger.error(raw[:3000])
             raise RuntimeError("登录页未找到 formhash")
         qid = parse_question(self.question_raw)
         log(f"提交登录: [{self.user}] 密码长度[{len(self.password)}] "
