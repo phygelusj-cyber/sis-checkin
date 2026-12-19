@@ -5,11 +5,13 @@ on:
     # 首签：提前预登录，跨过 0 点立即提交；00:10 作为独立兜底
     - cron: '30 15 * * *'   # 北京 23:30 首签预登录
     - cron: '10 16 * * *'   # 北京 00:10 首签兜底
+
     # 第二次签到：围绕 05:00 后分散重试，论坛未满 5 小时会自动跳过
     - cron: '23 21 * * *'   # 北京 05:23
     - cron: '53 22 * * *'   # 北京 06:53
     - cron: '23 0 * * *'    # 北京 08:23
     - cron: '53 1 * * *'    # 北京 09:53
+
     # 第三次签到：从 10:23 起持续补位，覆盖第二次签到延迟后的 5 小时窗口
     - cron: '23 2 * * *'    # 北京 10:23
     - cron: '53 3 * * *'    # 北京 11:53
@@ -32,7 +34,10 @@ jobs:
     timeout-minutes: 45
     env:
       SIS_AT_MIDNIGHT: ${{ github.event.schedule == '30 15 * * *' && '1' || '0' }}
-      RUN_LABEL: ${{ github.event.schedule == '30 15 * * *' && '首签预登录(23:30)' || github.event.schedule == '10 16 * * *' && '首签兜底(00:10)' || '自动补签检查' }}
+      RUN_LABEL: >-
+        ${{ github.event.schedule == '30 15 * * *' && '首签预登录(23:30)' ||
+        github.event.schedule == '10 16 * * *' && '首签兜底(00:10)' ||
+        '自动补签检查' }}
       DEBUG: '0'
       SIS_USER_1: ${{ secrets.SIS_USER_1 }}
       SIS_PASS_1: ${{ secrets.SIS_PASS_1 }}
@@ -58,13 +63,8 @@ jobs:
       WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - run: pip install requests pyotp curl_cffi playwright
-
-      - run: python -m playwright install --with-deps chromium
-
+      - run: pip install requests pyotp
       - run: python checkin.py
