@@ -379,18 +379,20 @@ class Client:
         self.totp_secret = acct["totp"]
         self.server_offset = 0.0
         self._offset_logged = False
-        self._in_challenge = False
+        # 关键: HTTP 会话与过盾浏览器必须使用完全相同的 UA,
+        # 否则雷池盾认为通行 cookie 与 UA 不匹配 -> 302 重定向循环
+        self.ua = UA_LIST[0]
         if HAVE_CFFI:
             self.s = cffi_requests.Session(impersonate="chrome")
             log(f"[{self.user}] HTTP层: curl_cffi Chrome指纹模拟 ✓")
         else:
             self.s = requests.Session()
-            self.s.headers.update({
-                "User-Agent": random.choice(UA_LIST),
-                "Accept-Language": "zh-CN,zh;q=0.9",
-            })
             log(f"[{self.user}] HTTP层: requests(裸TLS, 会被盾拦) — yml 需安装 curl_cffi")
-        self.s.headers.update({"Referer": self.base + "/index.php"})
+        self.s.headers.update({
+            "User-Agent": self.ua,
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": self.base + "/index.php",
+        })
         if PROXY:
             self.s.proxies = {"http": PROXY, "https": PROXY}
             log(f"[{self.user}] 已启用代理: {PROXY}")
@@ -409,6 +411,40 @@ class Client:
             out[k] = v
         return out
 
+    def _safe_clear_cookies(self):
+        try:
+            self.s.cookies.clear()
+        except Exception:
+            pass
+
+    def _import_cookie(self, ck):
+        """把浏览器 cookie 灌回 HTTP 会话, 兼容 curl_cffi 与 requests 的 jar 结构"""
+        name = ck.get("name")
+        value = ck.get("value")
+        if not name:
+            return
+        dom = ck.get("domain") or ""
+        path = ck.get("path") or "/"
+        try:
+            self.s.cookies.set(name, value, domain=dom, path=path)
+            return
+        except Exception:
+            pass
+        try:
+            import http.cookiejar as _cj
+            c = _cj.Cookie(0, name, value, None, False,
+                           dom.lstrip(".") or "sexinsex.net",
+                           dom.startswith("."), path,
+                           bool(ck.get("secure")), None, None, {}, None)
+            self.s.cookies.jar.set_cookie(c)
+            return
+        except Exception:
+            pass
+        try:
+            self.s.cookies.set(name, value)
+        except Exception:
+            pass
+
     def _pass_challenge(self, url):
         """启动无头 Chromium 执行 WAF 的 JS 挑战, 把通过后的 cookies 灌回本会话"""
         if not HAVE_PLAYWRIGHT:
@@ -420,7 +456,8 @@ class Client:
         try:
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
-                ctx = browser.new_context(user_agent=UA_LIST[0], locale="zh-CN")
+                # UA 与 HTTP 会话保持完全一致
+                ctx = browser.new_context(user_agent=self.ua, locale="zh-CN")
                 page = ctx.new_page()
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
                 deadline = time.time() + 45
@@ -447,23 +484,21 @@ class Client:
         except Exception as e:
             logger.error(f"浏览器过盾异常: {type(e).__name__}: {e}")
             return False
+        if cookies:
+            log("过盾 cookies: " + ", ".join(str(c.get("name")) for c in cookies))
         for ck in cookies:
-            try:
-                self.s.cookies.set(ck.get("name"), ck.get("value"),
-                                   domain=ck.get("domain"), path=ck.get("path"))
-            except Exception:
-                try:
-                    self.s.cookies.set(ck.get("name"), ck.get("value"))
-                except Exception:
-                    pass
+            self._import_cookie(ck)
         log(f"浏览器过盾{'成功' if passed else '未确认'}, 获取 {len(cookies)} 个 cookies")
         return passed and len(cookies) > 0
 
     def _request(self, method, path, data=None, extra_headers=None):
         url = self._url(path)
         last = None
-        for attempt in range(1, RETRIES + 1):
+        attempt = 0
+        solves = 0
+        while attempt < RETRIES:
             try:
+                attempt += 1
                 if attempt > 1:
                     wait = 5 * attempt
                     log(f"等待 {wait} 秒, 第 {attempt}/{RETRIES} 次尝试 ...")
@@ -488,19 +523,23 @@ class Client:
                 if r.status_code in (403, 503):
                     raise RuntimeError(f"HTTP {r.status_code} 可能被盾拦截: {url}")
                 text = gbk_text(r.content)
-                # 命中 WAF JS 挑战页 -> 用无头浏览器过盾后重试
-                if looks_like_challenge(text) and not self._in_challenge:
-                    self._in_challenge = True
-                    try:
-                        solved = self._pass_challenge(url)
-                    finally:
-                        self._in_challenge = False
-                    if solved:
+                if looks_like_challenge(text):
+                    if solves >= 3:
+                        logger.error(f"[{self.user}] 过盾 {solves} 次后仍命中挑战页, 停止重试")
+                        return r, text
+                    solves += 1
+                    if self._pass_challenge(url):
+                        # 过盾本身不消耗重试次数
+                        attempt -= 1
                         log("已通过安全验证, 重试原请求 ...")
                         continue
+                    return r, text
                 return r, text
             except _NET_ERRORS as e:
                 last = e
+                if "redirect" in str(e).lower():
+                    log("检测到重定向循环: 过盾 cookie 对本会话无效, 清除 cookies 后重试 ...")
+                    self._safe_clear_cookies()
                 logger.warning(f"网络异常(第 {attempt} 次): {type(e).__name__}: {e}")
         raise last
 
