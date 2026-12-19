@@ -2,7 +2,6 @@
 """
 SIS 论坛自动打卡 (多账号 + 三签 + 管理打卡 + WxPusher 结果推送)
 """
-
 import os
 import re
 import sys
@@ -11,16 +10,34 @@ import random
 import logging
 import traceback
 from html import unescape
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlencode
 from email.utils import parsedate_to_datetime
 
 import requests
 import pyotp
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-BJ_OFFSET = 8 * 3600          # 北京时间 = UTC+8
+# ── curl_cffi: 模拟真实 Chrome TLS 指纹, 绕过论坛 WAF 对 python-requests 的识别 ──
+HAVE_CFFI = False
+CURL_ERROR = None
+try:
+    import curl_cffi
+    from curl_cffi import requests as cffi_requests
+    HAVE_CFFI = True
+    CURL_ERROR = getattr(curl_cffi, "CurlError", None)
+    if CURL_ERROR is None:
+        from curl_cffi.requests.errors import RequestsError
+        CURL_ERROR = RequestsError
+except Exception:
+    pass
 
+_NET_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+if CURL_ERROR:
+    _NET_ERRORS = _NET_ERRORS + (CURL_ERROR,)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BJ_OFFSET = 8 * 3600  # 北京时间 = UTC+8
 IS_LOCAL = os.environ.get("GITHUB_ACTIONS", "").lower() != "true"
+
 
 def load_env_file():
     p = os.path.join(BASE_DIR, ".env")
@@ -45,14 +62,15 @@ def load_env_file():
         if k and k not in os.environ:
             os.environ[k] = v
 
+
 load_env_file()
 
 # ─────────────── 全局配置 ───────────────
-PROXY        = os.environ.get("SIS_PROXY", "").strip()
-DEBUG        = os.environ.get("DEBUG", "0") == "1"
-AT_MIDNIGHT  = os.environ.get("SIS_AT_MIDNIGHT", "0").strip().lower() in ("1", "true", "yes", "on")
+PROXY = os.environ.get("SIS_PROXY", "").strip()
+DEBUG = os.environ.get("DEBUG", "0") == "1"
+AT_MIDNIGHT = os.environ.get("SIS_AT_MIDNIGHT", "0").strip().lower() in ("1", "true", "yes", "on")
 WXPUSHER_SPT = os.environ.get("WXPUSHER_SPT", "").strip()
-RUN_LABEL    = os.environ.get("RUN_LABEL", "").strip()
+RUN_LABEL = os.environ.get("RUN_LABEL", "").strip()
 
 DOMAINS = ["https://sexinsex.net/bbs"]
 TIMEOUT = 30
@@ -60,15 +78,22 @@ RETRIES = 3
 ACCOUNT_GAP = (8, 15)
 
 QUESTION_NAMES = {
-    0: "无安全提问", 1: "母亲的名字", 2: "爷爷的名字", 3: "父亲出生的城市",
-    4: "您其中一位老师的名字", 5: "您个人计算机的型号",
-    6: "您最喜欢的餐馆名称", 7: "驾驶执照的最后四位数字",
+    0: "无安全提问",
+    1: "母亲的名字",
+    2: "爷爷的名字",
+    3: "父亲出生的城市",
+    4: "您其中一位老师的名字",
+    5: "您个人计算机的型号",
+    6: "您最喜欢的餐馆名称",
+    7: "驾驶执照的最后四位数字",
 }
+
 QUESTION_KEYWORDS = [
-    ("母亲", 1), ("爷爷", 2), ("父亲", 3), ("出生", 3), ("老师", 4),
-    ("计算机", 5), ("电脑", 5), ("餐馆", 6), ("餐厅", 6),
+    ("母亲", 1), ("爷爷", 2), ("父亲", 3), ("出生", 3),
+    ("老师", 4), ("计算机", 5), ("电脑", 5), ("餐馆", 6), ("餐厅", 6),
     ("驾照", 7), ("驾驶", 7), ("执照", 7),
 ]
+
 
 def parse_question(raw):
     if not raw:
@@ -81,10 +106,12 @@ def parse_question(raw):
             return str(num)
     return v
 
+
 def mask(s):
     if not s:
         return "(空)"
     return s[0] + "*" * max(len(s) - 1, 1)
+
 
 def load_accounts():
     accounts = []
@@ -105,7 +132,8 @@ def load_accounts():
     legacy = os.environ.get("SIS_USER", "").strip()
     if legacy and all(a["user"] != legacy for a in accounts):
         accounts.append({
-            "idx": len(accounts) + 1, "user": legacy,
+            "idx": len(accounts) + 1,
+            "user": legacy,
             "pass": os.environ.get("SIS_PASS", "").strip(),
             "question": os.environ.get("SIS_QUESTION", "").strip(),
             "answer": os.environ.get("SIS_ANSWER", "").strip(),
@@ -113,25 +141,31 @@ def load_accounts():
         })
     return accounts
 
+
 logger = logging.getLogger("sis")
 logger.setLevel(logging.DEBUG)
 _fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
 
+
 def _bj_time(secs=None):
     """日志时间戳按北京时间显示(GitHub Actions 默认 UTC)"""
     return time.gmtime((secs if secs is not None else time.time()) + BJ_OFFSET)
-_fmt.converter = _bj_time
 
+
+_fmt.converter = _bj_time
 _sh = logging.StreamHandler(sys.stdout)
 _sh.setFormatter(_fmt)
 logger.addHandler(_sh)
+
 if IS_LOCAL:
     _fh = logging.FileHandler(os.path.join(BASE_DIR, "sis_checkin.log"), encoding="utf-8")
     _fh.setFormatter(_fmt)
     logger.addHandler(_fh)
 
+
 def log(msg):
     logger.info(str(msg))
+
 
 UA_LIST = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -140,12 +174,15 @@ UA_LIST = [
 
 FORM_RE = re.compile(r"<form\b[^>]*>.*?</form>", re.S | re.I)
 
+
 def attr(tag, name):
     m = re.search(r'(?<![\w-])' + name + r'\s*=\s*["\']([^"\']*)["\']', tag, re.I)
     return unescape(m.group(1)) if m else ""
 
+
 def gbk_text(content):
     return content.decode("gbk", errors="replace")
+
 
 def extract_message(text):
     pats = [
@@ -161,10 +198,12 @@ def extract_message(text):
                 return seg[:200]
     return ""
 
+
 def find_formhash(text):
     m = (re.search(r'name=["\']formhash["\'][^>]*value=["\']([a-f0-9]{6,10})["\']', text, re.I)
          or re.search(r'formhash=([a-f0-9]{6,10})', text, re.I))
     return m.group(1) if m else ""
+
 
 def parse_form(form_html):
     head = form_html.split(">", 1)[0] + ">"
@@ -188,8 +227,8 @@ def parse_form(form_html):
             submits.setdefault(name, attr(tag, "value"))
     return {"action": attr(head, "action"),
             "method": (attr(head, "method") or "get").upper(),
-            "fields": fields,
-            "submits": submits}
+            "fields": fields, "submits": submits}
+
 
 def describe_form(form_html):
     head = form_html.split(">", 1)[0] + ">"
@@ -201,7 +240,9 @@ def describe_form(form_html):
         lines.append(f"  [{t}] {n or '(无name)'} = {v[:20] if v else '(空)'}")
     return "\n".join(lines)
 
+
 # ─────────────── 打卡格子状态解析 ───────────────
+
 def parse_slots(page):
     """解析 mycheckin 页面的格子 -> {seq: (class, 状态文字)}"""
     slots = {}
@@ -214,6 +255,7 @@ def parse_slots(page):
         status = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", ms.group(1))).strip() if ms else ""
         slots[seq] = (cls, status)
     return slots
+
 
 def compact_status(status):
     """格子状态压短: '已打 13:56' -> '13:56✓'"""
@@ -230,6 +272,7 @@ def compact_status(status):
         return "时间不足"
     return s[:12]
 
+
 def slots_str(slots):
     """格子状态拼成一行: '1次00:03✓ 2次待打 3次未解锁'"""
     parts = []
@@ -239,10 +282,13 @@ def slots_str(slots):
         parts.append(f"{seq}次{c}")
     return " ".join(parts)
 
+
 # ─────────────── 首签 ───────────────
+
 def bj_seconds(offset=0.0):
     t = time.gmtime(time.time() + offset + BJ_OFFSET)
     return t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec
+
 
 def wait_for_midnight(server_offset=0.0):
     bj_now = bj_seconds(server_offset)
@@ -264,14 +310,14 @@ def wait_for_midnight(server_offset=0.0):
         time.sleep(min(remain, 1800))
     log("已到北京时间 0 点, 开始打卡")
 
+
 # ─────────────── WxPusher 推送 ───────────────
+
 def push_notify(title, content):
     if not WXPUSHER_SPT:
         log("未配置 WXPUSHER_SPT, 跳过推送(不影响打卡)")
         return
-    payload = {"spt": WXPUSHER_SPT,
-               "summary": title[:100],
-               "content": content[:480]}
+    payload = {"spt": WXPUSHER_SPT, "summary": title[:100], "content": content[:480]}
     for attempt in (1, 2):
         try:
             r = requests.post("https://wxpusher.zjiecode.com/api/send/message/simple-push",
@@ -286,24 +332,26 @@ def push_notify(title, content):
             time.sleep(5)
     log("推送失败(不影响打卡结果, 打卡明细见上方日志)")
 
+
 def build_report(results, mode):
     """results: [{user, login, punch, staff}] -> (标题, 正文)"""
     now = time.strftime("%m-%d %H:%M", time.gmtime(time.time() + BJ_OFFSET))
     ok_count = 0
     lines = [f"SIS打卡 {now} ({mode})"]
     for r in results:
-        ok = (r["login"] == "成功" and r["punch"] != "未执行"
-              and not r["punch"].startswith("失败"))
+        ok = (r["login"] == "成功" and r["punch"] != "未执行" and not r["punch"].startswith("失败"))
         ok_count += ok
         icon = "✅" if ok else "❌"
         login = r["login"][:50]
         lines.append(f"{icon}{r['user']} 登录:{login} 打卡:{r['punch']} 管理:{r['staff']}")
     lines.append(f"合计 {ok_count}/{len(results)} 成功")
-    title = (f"SIS打卡成功{ok_count}/{len(results)}" if ok_count == len(results)
-             else f"SIS打卡异常{ok_count}/{len(results)}")
+    title = (f"SIS打卡成功{ok_count}/{len(results)}"
+             if ok_count == len(results) else f"SIS打卡异常{ok_count}/{len(results)}")
     return title, "\n".join(lines)
 
+
 # ─────────────── 客户端 ───────────────
+
 class Client:
     def __init__(self, base, acct):
         self.base = base.rstrip("/")
@@ -315,12 +363,17 @@ class Client:
         self.totp_secret = acct["totp"]
         self.server_offset = 0.0
         self._offset_logged = False
-        self.s = requests.Session()
-        self.s.headers.update({
-            "User-Agent": random.choice(UA_LIST),
-            "Referer": self.base + "/index.php",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-        })
+        if HAVE_CFFI:
+            self.s = cffi_requests.Session(impersonate="chrome")
+            log(f"[{self.user}] HTTP层: curl_cffi Chrome指纹模拟 ✓")
+        else:
+            self.s = requests.Session()
+            self.s.headers.update({
+                "User-Agent": random.choice(UA_LIST),
+                "Accept-Language": "zh-CN,zh;q=0.9",
+            })
+            log(f"[{self.user}] HTTP层: requests(裸TLS, 会被盾拦) — yml 需安装 curl_cffi")
+        self.s.headers.update({"Referer": self.base + "/index.php"})
         if PROXY:
             self.s.proxies = {"http": PROXY, "https": PROXY}
             log(f"[{self.user}] 已启用代理: {PROXY}")
@@ -354,8 +407,8 @@ class Client:
                 if method == "GET":
                     r = self.s.get(url, timeout=TIMEOUT, headers=extra_headers or {})
                 else:
-                    r = self.s.post(url, data=self._enc(data or {}),
-                                    timeout=TIMEOUT, headers=extra_headers or {})
+                    body = urlencode(self._enc(data or {}))
+                    r = self.s.post(url, data=body, timeout=TIMEOUT, headers=extra_headers or {})
                 log(f"<< HTTP {r.status_code} ({len(r.content)} 字节)")
                 d = r.headers.get("Date")
                 if d and not self._offset_logged:
@@ -368,8 +421,7 @@ class Client:
                 if r.status_code in (403, 503):
                     raise RuntimeError(f"HTTP {r.status_code} 可能被盾拦截: {url}")
                 return r, gbk_text(r.content)
-            except (requests.exceptions.ConnectionError,
-                    requests.exceptions.Timeout) as e:
+            except _NET_ERRORS as e:
                 last = e
                 logger.warning(f"网络异常(第 {attempt} 次): {type(e).__name__}: {e}")
         raise last
@@ -390,14 +442,17 @@ class Client:
         log(f"调试文件已保存: {fn}")
 
     def has_auth_cookie(self):
-        return any("auth" in c.name.lower() for c in self.s.cookies)
+        for c in self.s.cookies:
+            name = getattr(c, "name", c)
+            if "auth" in str(name).lower():
+                return True
+        return False
 
     def needs_2fa(self, text):
         tl = text.lower()
         if "twofa" in tl or "totp" in tl:
             return True
-        for k in ("两步验证", "二步验证", "动态码", "动态密码", "验证并登录",
-                  "谷歌验证", "身份验证", "验证器"):
+        for k in ("两步验证", "二步验证", "动态码", "动态密码", "验证并登录", "谷歌验证", "身份验证", "验证器"):
             if k in text:
                 return True
         return False
@@ -423,16 +478,22 @@ class Client:
         return None
 
     # ─────────────── 登录 ───────────────
+
     def _credential_phase(self):
         r, text = self.get("logging.php?action=login")
         fh = find_formhash(text)
         if not fh:
+            raw = gbk_text(r.content)
+            m_title = re.search(r"<title>(.*?)</title>", raw, re.I | re.S)
+            title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:120] if m_title else "(无标题)"
+            head = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw))[:400]
+            logger.error(f"[{self.user}] 登录页异常诊断: HTTP {r.status_code}, "
+                         f"{len(r.content)} 字节, 标题[{title}]")
+            logger.error(f"[{self.user}] 响应开头: {head}")
             raise RuntimeError("登录页未找到 formhash")
-
         qid = parse_question(self.question_raw)
         log(f"提交登录: [{self.user}] 密码长度[{len(self.password)}] "
             f"提问[{qid or '未配置'}] 答案[{mask(self.answer)}]")
-
         data = {
             "formhash": fh,
             "referer": "index.php",
@@ -456,7 +517,6 @@ class Client:
         for cycle in (1, 2):
             log(f"---- [{self.user}] 登录周期 {cycle}/2 ----")
             r, text, fh = self._credential_phase()
-
             if self.needs_2fa(text):
                 if not self.totp_secret:
                     raise RuntimeError(
@@ -471,18 +531,17 @@ class Client:
                 if self.has_auth_cookie():
                     log(f"[{self.user}] 登录成功: 已获得 auth cookie ✓")
                     return
-                msg = extract_message(text)
-                hint = ""
-                if msg:
-                    if "密码" in msg and "通过" not in msg:
-                        hint = f"(检查 SIS_PASS_{self.idx})"
-                    elif any(k in msg for k in ("提问", "回答", "安全")):
-                        hint = (f"(检查 SIS_QUESTION_{self.idx}/SIS_ANSWER_{self.idx}, "
-                                "没绑定提问就置空)")
-                    elif any(k in msg for k in ("尝试", "锁定")):
-                        hint = "(错误次数过多被临时锁定)"
-                raise RuntimeError("登录被拒绝: " + (msg or "(论坛未返回具体原因)") + hint)
-
+            msg = extract_message(text)
+            hint = ""
+            if msg:
+                if "密码" in msg and "通过" not in msg:
+                    hint = f"(检查 SIS_PASS_{self.idx})"
+                elif any(k in msg for k in ("提问", "回答", "安全")):
+                    hint = (f"(检查 SIS_QUESTION_{self.idx}/SIS_ANSWER_{self.idx}, "
+                            "没绑定提问就置空)")
+                elif any(k in msg for k in ("尝试", "锁定")):
+                    hint = "(错误次数过多被临时锁定)"
+            raise RuntimeError("登录被拒绝: " + (msg or "(论坛未返回具体原因)") + hint)
         raise RuntimeError("两步验证多次未通过(验证码错误): 核对 SIS_TOTP 与验证器 App 是否一致, "
                            "或等 30-60 分钟后再试")
 
@@ -490,7 +549,6 @@ class Client:
         totp = pyotp.TOTP(self.totp_secret)
         referer = {"Referer": self.base + "/logging.php?action=login&loginsubmit=yes"}
         text = html
-
         for attempt in (1, 2):
             forms = FORM_RE.findall(text)
             fhtml = (next((f for f in forms if "twofa_code" in f.lower()), None)
@@ -501,24 +559,20 @@ class Client:
             code_field = self._find_code_field(target["fields"])
             if not code_field:
                 raise RuntimeError("未找到验证码输入框")
-
             data = dict(target["fields"])
             data.update(target["submits"])
             code = self._totp_now(totp)
             data[code_field] = code
             action = target["action"] or "logging.php?action=twofa"
             log(f"[{self.user}] 提交验证码[{code}] -> {action}")
-
             r, text = self.post(action, data, headers=referer)
             self.dump(f"twofa_response_c{cycle}_{attempt}", r.content)
             msg = extract_message(text)
             if msg:
                 log(f"论坛提示: {msg}")
-
             if self.has_auth_cookie():
                 log("两步验证通过 ✓")
                 return True
-
             if attempt == 1:
                 log("验证码未通过, 等待下一个 30 秒窗口换新码 ...")
                 remain = totp.interval - (time.time() % totp.interval)
@@ -526,24 +580,21 @@ class Client:
         return False
 
     # ─────────────── 普通打卡 ───────────────
+
     def punch(self):
         attempts = 0
         while True:
             r, page = self.get("mycheckin.php")
             self.dump("mycheckin_page", r.content)
-
             if 'id="ck_login_btn"' in page:
                 raise RuntimeError("打卡页是游客版 — 登录态未生效")
-
             slots_info = parse_slots(page)
             log(f"[{self.user}] 今日格子: {slots_str(slots_info)}")
-
             slots = re.findall(r'<div\s+class="([^"]*)"[^>]*data-seq=["\'](\d+)["\']', page)
             done_cnt = sum(1 for cls, _ in slots if "ck-slot-done" in cls)
             if done_cnt >= 3:
                 log(f"[{self.user}] 今日 3 次打卡已全部完成")
                 return f"3次已完成(跳过)[{slots_str(slots_info)}]"
-
             mform = re.search(r'<form[^>]*id=["\']ck_punch_form["\'][^>]*>(.*?)</form>', page, re.S | re.I)
             if not mform:
                 raise RuntimeError("登录态正常但未找到打卡表单")
@@ -552,7 +603,6 @@ class Client:
             fh = form["fields"].get("formhash") or find_formhash(page)
             if not fh:
                 raise RuntimeError("打卡表单里没有 formhash")
-
             seq = "?"
             can_submit = True
             state = ""
@@ -567,7 +617,6 @@ class Client:
                     can_submit = False
             else:
                 seq = next((s for cls, s in slots if "ck-slot-next" in cls), "1")
-
             if not can_submit:
                 mrem = re.search(r'data-remain=["\'](\d+)["\']', page)
                 if mrem:
@@ -576,18 +625,15 @@ class Client:
                     return f"第{seq}次间隔未到({mins}分钟, 跳过)[{slots_str(slots_info)}]"
                 log(f"[{self.user}] 当前不可打卡: state={state} (今日剩余时间不足)")
                 return f"今日剩余时间不足(跳过)[{slots_str(slots_info)}]"
-
             data = dict(form["fields"])
             data.update(form["submits"])
             data["formhash"] = fh
             log(f"[{self.user}] 提交第 {seq} 次打卡 -> POST {action}")
-            r, resp = self.post(action, data,
-                                headers={"Referer": self.base + "/mycheckin.php"})
+            r, resp = self.post(action, data, headers={"Referer": self.base + "/mycheckin.php"})
             self.dump("last_punch_response", r.content)
             msg = extract_message(resp)
             if msg:
                 log(f"打卡返回: {msg}")
-
             r, page2 = self.get("mycheckin.php")
             target_cls = ""
             for cls, s in re.findall(r'<div\s+class="([^"]*)"[^>]*data-seq=["\'](\d+)["\']', page2):
@@ -604,22 +650,20 @@ class Client:
             time.sleep(15)
 
     # ─────────────── 管理打卡 ───────────────
+
     def staff_punch(self):
         r, page = self.get("staffcheckin.php")
         self.dump("staff_page", r.content)
-
         if "权限不足" in page or "仅论坛管理人员" in page:
             log(f"[{self.user}] 管理打卡: 无权限(非管理人员), 跳过")
             return "无权限(跳过)"
         if 'id="ck_login_btn"' in page:
             raise RuntimeError("管理打卡页是游客版 — 登录态未生效")
-
         parts = re.split(r'(?=<div[^>]*id="st_area_card_\d+")', page)
         cards = [p for p in parts if 'id="st_area_card_' in p]
         if not cards:
             log(f"[{self.user}] 管理打卡: 页面无可签大区, 跳过")
             return "无在职大区(跳过)"
-
         log(f"[{self.user}] 管理打卡: 共 {len(cards)} 个在职大区")
         signed, alldone, abnormal = [], [], []
         for card in cards:
@@ -627,19 +671,16 @@ class Client:
             area = maid.group(1) if maid else "?"
             mname = re.search(r'今日签到\s*·\s*([^<]+)', card)
             name = mname.group(1).strip() if mname else f"大区{area}"
-
             mform = re.search(r'<form[^>]*id="st_signin_form_' + area + r'"[^>]*>.*?</form>',
                               card, re.S | re.I)
             if not mform:
                 abnormal.append(f"{name}(无表单)")
                 continue
             form = parse_form(mform.group(0))
-
             mbtn = re.search(r'<button[^>]*id="st_btn_signin_' + area + r'"[^>]*>(.*?)</button>',
                              card, re.S | re.I)
             btn_text = re.sub(r"<[^>]+>", "", mbtn.group(1)).strip() if mbtn else ""
             disabled = bool(mbtn and re.search(r'\bdisabled\b', mbtn.group(0), re.I))
-
             if disabled or "已签到" in btn_text:
                 log(f"  [{name}] 今日已签到, 跳过")
                 alldone.append(name)
@@ -648,18 +689,15 @@ class Client:
                 log(f"  [{name}] 按钮状态异常[{btn_text}], 不提交")
                 abnormal.append(f"{name}[{btn_text}]")
                 continue
-
             data = dict(form["fields"])
             data.update(form["submits"])
             action = form["action"] or "staffcheckin.php?action=signin"
             log(f"  [{name}] 提交管理签到 -> POST {action}")
-            r, resp = self.post(action, data,
-                                headers={"Referer": self.base + "/staffcheckin.php"})
+            r, resp = self.post(action, data, headers={"Referer": self.base + "/staffcheckin.php"})
             self.dump("staff_punch_response", r.content)
             msg = extract_message(resp)
             if msg:
                 log(f"  论坛提示: {msg}")
-
             r2, page2 = self.get("staffcheckin.php")
             m2 = re.search(r'<button[^>]*id="st_btn_signin_' + area + r'"[^>]*>(.*?)</button>',
                            page2, re.S | re.I)
@@ -670,7 +708,6 @@ class Client:
                 signed.append(name)
             else:
                 raise RuntimeError(f"[{name}] 管理签到提交后未生效(按钮[{t2 or '禁用'}])")
-
         seg = []
         if signed:
             seg.append("签到成功:" + ",".join(signed))
@@ -679,6 +716,7 @@ class Client:
         if abnormal:
             seg.append("异常跳过:" + ",".join(abnormal))
         return "; ".join(seg) if seg else "无状态"
+
 
 def run_account(acct):
     """跑单个账号: 登录。返回结果 dict 和 Client"""
@@ -700,16 +738,17 @@ def run_account(acct):
         entry["login"] = "失败:" + _short(last_err or "未知")
     return entry, c
 
+
 def _short(e, n=45):
     s = str(e).replace("\n", " ")
     return s[:n] + ("…" if len(s) > n else "")
+
 
 def main():
     logger.info("=" * 60)
     logger.info(f"SIS 自动打卡启动 (环境: {'本地' if IS_LOCAL else 'GitHub Actions'})")
     logger.info(f"首签: {'开' if AT_MIDNIGHT else '关'} | DEBUG: {'开' if DEBUG else '关'} "
                 f"| 推送: {'配置' if WXPUSHER_SPT else '未配置'}")
-
     accounts = load_accounts()
     if not accounts:
         logger.error("未找到任何账号配置")
@@ -749,8 +788,8 @@ def main():
 
         offset = next((c.server_offset for _, c in entries if c), 0.0)
         wait_for_midnight(offset)
-
         logger.info("0 点已到, 执行首签 ...")
+
         for entry, c in entries:
             if c is None:
                 continue
@@ -791,9 +830,7 @@ def main():
                     logger.error(f"站点 {base} 登录失败: {e}")
                     logger.error(traceback.format_exc())
                     c = None
-            if c is None:
-                entry["login"] = "失败:" + _short(last_err or "未知")
-            else:
+            if c is not None:
                 try:
                     entry["punch"] = c.punch()
                 except Exception as e:
@@ -837,11 +874,11 @@ def main():
         logger.info("本轮无新签到或异常，仅检查后跳过，不发送推送")
 
     failed = [r["user"] for r in results
-              if r["login"].startswith("失败")
-              or r["punch"].startswith("失败") or r["punch"] == "未执行"
-              or r["staff"].startswith("失败")]
+              if r["login"].startswith("失败") or r["punch"].startswith("失败")
+              or r["punch"] == "未执行" or r["staff"].startswith("失败")]
     if failed:
         raise SystemExit("有失败项: " + ", ".join(failed))
+
     logger.info("全部账号处理完成 ✓")
 
 
