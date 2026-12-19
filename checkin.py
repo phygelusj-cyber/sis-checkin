@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 SIS 论坛自动打卡 (多账号 + 三签 + WxPusher 结果推送)
-反盾方案: 无头 Chromium 浏览器内登录, 登录后所有请求走浏览器通道(会话/formhash 同源)
+反盾方案: 无头 Chromium 浏览器内登录(过盾+表单+2FA), 登录后全部请求走浏览器通道(会话同源)
+登录成功核验: auth cookie + 论坛「欢迎您回来」提示双重确认
 """
 import os
 import re
@@ -532,26 +533,45 @@ class Client:
         body 必须是已按 GBK percent-encode 的 ASCII 字符串。"""
         self._ensure_browser()
         cur = self._page.url or ""
-        if not cur.startswith("http"):
+        if ("about:blank" in cur) or (not cur.startswith("http")):
             self._page.goto(self.base + "/index.php",
                             wait_until="domcontentloaded", timeout=60000)
             self._wait_challenge_passed()
         referer = ""
         if extra_headers:
             referer = extra_headers.get("Referer") or extra_headers.get("referer") or ""
-        js = """async ({u, m, b, ref}) => {
-            const opt = {method: m, credentials: 'include', redirect: 'follow'};
-            const headers = {};
-            if (m === 'POST') { headers['Content-Type'] = 'application/x-www-form-urlencoded'; opt.body = b; }
-            if (ref) opt.referrer = ref;
-            opt.headers = headers;
-            const r = await fetch(u, opt);
-            const buf = await r.arrayBuffer();
-            return {status: r.status, text: new TextDecoder('gbk').decode(buf)};
+        js = """async (arg) => {
+            const {u, m, b, ref} = arg;
+            try {
+                const opt = {method: m, credentials: 'include', redirect: 'follow', headers: {}};
+                if (m === 'POST') {
+                    opt.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+                    opt.body = b;
+                }
+                if (ref) opt.referrer = ref;
+                const r = await fetch(u, opt);
+                const buf = await r.arrayBuffer();
+                let t = '';
+                try { t = new TextDecoder('gbk').decode(buf); }
+                catch (e) { t = new TextDecoder('utf-8').decode(buf); }
+                return {ok: true, status: r.status, len: buf.byteLength, text: t, err: ''};
+            } catch (e) {
+                return {ok: false, status: 0, len: 0, text: '',
+                        err: String((e && e.message) || e)};
+            }
         }"""
+        payload = {"u": url, "m": method, "b": body, "ref": referer}
         log(f">> [{self.user}] [浏览器] {method} {url}")
-        out = self._page.evaluate(js, {"u": url, "m": method, "b": body, "ref": referer})
-        status, text = out["status"], out["text"]
+        out = self._page.evaluate(js, payload)
+        if not isinstance(out, dict):
+            raise RuntimeError(f"浏览器 fetch 返回异常: {repr(out)[:200]}")
+        status = int(out.get("status") or 0)
+        text = out.get("text") or ""
+        err = out.get("err") or ""
+        if err:
+            logger.error(f"[{self.user}] 浏览器 fetch 内部错误: {err}")
+        if not status and not text:
+            raise RuntimeError(f"浏览器 fetch 失败: {err or repr(out)[:200]}")
         log(f"<< [浏览器fetch] HTTP {status} ({len(text)} 字符)")
         # fetch 若命中挑战页: 导航站点重新过盾后再试一次
         if looks_like_challenge(text):
@@ -559,9 +579,11 @@ class Client:
             self._page.goto(self.base + "/index.php",
                             wait_until="domcontentloaded", timeout=60000)
             if self._wait_challenge_passed():
-                out = self._page.evaluate(js, {"u": url, "m": method, "b": body, "ref": referer})
-                status, text = out["status"], out["text"]
-                log(f"<< [浏览器fetch重试] HTTP {status} ({len(text)} 字符)")
+                out = self._page.evaluate(js, payload)
+                if isinstance(out, dict):
+                    status = int(out.get("status") or 0)
+                    text = out.get("text") or ""
+                    log(f"<< [浏览器fetch重试] HTTP {status} ({len(text)} 字符)")
         self._sync_cookies_from_browser()
         return status, text
 
@@ -610,8 +632,13 @@ class Client:
             page.wait_for_load_state("domcontentloaded", timeout=30000)
             time.sleep(2)
             html = page.content()
-            # 只认真正的两步验证表单特征(页面上"双重身份验证"宣传横幅不算!)
-            if self.needs_2fa(html):
+            cur_url = page.url or ""
+            msg = extract_message(html)
+            if msg:
+                log(f"论坛提示: {msg}")
+            # 只认真正的两步验证表单/地址(action=twofa, twofa_code 输入框),
+            # 登录页上的「双重身份验证(2FA)」宣传横幅不会误判
+            if self.needs_2fa(html, cur_url):
                 if not self.totp_secret:
                     raise RuntimeError(f"论坛要求两步验证, 但未配置 SIS_TOTP_{self.idx}")
                 if not self._browser_2fa():
@@ -619,16 +646,28 @@ class Client:
                         log("两步验证未通过, 重试完整登录 ...")
                         continue
                     raise RuntimeError("两步验证多次未通过: 核对 SIS_TOTP 与验证器 App 是否一致")
+            # 成功核验: auth cookie + 「欢迎您回来」提示
             cookies = self._ctx.cookies()
             for ck in cookies:
                 self._import_cookie(ck)
-            if any("auth" in str(c.get("name")).lower() for c in cookies):
+            try:
+                final_html = page.content()
+            except Exception:
+                final_html = ""
+            final_msg = extract_message(final_html) or msg
+            has_auth = any("auth" in str(c.get("name")).lower() for c in cookies)
+            has_welcome = ("欢迎您回来" in (final_html or "")) or ("欢迎您回来" in (html or ""))
+            if has_welcome:
                 self.force_browser = True
-                log(f"[{self.user}] 登录成功: 已获得 auth cookie ✓ "
+                log(f"[{self.user}] 登录成功: 论坛提示[{final_msg}] ✓ "
                     f"(共 {len(cookies)} 个 cookies, 后续请求走浏览器通道)")
                 return
-            msg = extract_message(html)
-            tip = msg or re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()[:150]
+            if has_auth:
+                self.force_browser = True
+                log(f"[{self.user}] 登录成功: 已获得 auth cookie ✓ 页面提示[{final_msg or '(无)'}] "
+                    f"(共 {len(cookies)} 个 cookies, 后续请求走浏览器通道)")
+                return
+            tip = final_msg or re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", final_html or "")).strip()[:150]
             hint = ""
             if tip:
                 if "密码" in tip and "通过" not in tip:
@@ -637,7 +676,7 @@ class Client:
                     hint = "(错误次数过多被临时锁定)"
                 elif any(k in tip for k in ("提问", "回答")):
                     hint = f"(检查 SIS_QUESTION_{self.idx}/SIS_ANSWER_{self.idx})"
-            logger.error(f"[{self.user}] 浏览器登录未获 auth cookie, 页面提示: {tip}")
+            logger.error(f"[{self.user}] 浏览器登录未获 auth cookie, 当前页[{cur_url}] 提示: {tip}")
             raise RuntimeError("浏览器登录未获 auth cookie: " + (tip or "(论坛未返回提示)") + hint)
         raise RuntimeError("登录重试次数用尽")
 
@@ -671,10 +710,16 @@ class Client:
             log(f"[{self.user}] 浏览器内提交两步验证码[{code}]")
             if btn:
                 btn.click()
+            else:
+                box.press("Enter")
             page.wait_for_load_state("domcontentloaded", timeout=30000)
             time.sleep(2)
+            html = page.content()
+            m = extract_message(html)
+            if m:
+                log(f"论坛提示: {m}")
             cookies = self._ctx.cookies()
-            if any("auth" in str(c.get("name")).lower() for c in cookies):
+            if any("auth" in str(c.get("name")).lower() for c in cookies) or ("欢迎您回来" in html):
                 self._sync_cookies_from_browser()
                 log("两步验证通过 ✓")
                 return True
@@ -684,11 +729,13 @@ class Client:
                 time.sleep(remain + 1.5)
         return False
 
-    # ── 2FA 检测: 只认真正的两步验证表单, 不认宣传横幅 ──
+    # ── 2FA 检测: 只认真正的两步验证表单特征(action=twofa / twofa_code 输入框),
+    #    登录页「双重身份验证(2FA)」宣传横幅不含 twofa 字样, 不会误判 ──
 
-    def needs_2fa(self, text):
+    def needs_2fa(self, text, url=""):
         tl = (text or "").lower()
-        return ("twofa" in tl or "totp" in tl)
+        u = (url or "").lower()
+        return ("twofa" in tl) or ("twofa" in u) or ("totp" in tl)
 
     def _totp_now(self, totp):
         now = time.time() + self.server_offset
@@ -698,7 +745,7 @@ class Client:
             now = time.time() + self.server_offset
         return totp.at(now)
 
-    # ── HTTP 会话基础(备用通道) ──
+    # ── HTTP 会话基础(备用通道, 仅浏览器不可用时) ──
 
     def _url(self, path):
         return path if path.startswith("http") else urljoin(self.base + "/", path.lstrip("/"))
@@ -715,7 +762,6 @@ class Client:
         return out
 
     def _request(self, method, path, data=None, extra_headers=None):
-        """curl_cffi 备用通道(仅浏览器不可用时)"""
         url = self._url(path)
         last = None
         for attempt in range(1, RETRIES + 1):
