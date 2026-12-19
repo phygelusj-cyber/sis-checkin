@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SIS 论坛自动打卡 (多账号 + 三签 + WxPusher 结果推送)
-反盾方案: 无头 Chromium 浏览器内登录(过盾+表单+2FA) + curl_cffi 快车道 + POST 浏览器兜底
+反盾方案: 无头 Chromium 浏览器内登录, 登录后所有请求走浏览器通道(会话/formhash 同源)
 """
 import os
 import re
@@ -17,7 +17,7 @@ from email.utils import parsedate_to_datetime
 import requests
 import pyotp
 
-# ── curl_cffi: 模拟真实 Chrome TLS 指纹 ──
+# ── curl_cffi: 模拟真实 Chrome TLS 指纹(备用通道) ──
 HAVE_CFFI = False
 CURL_ERROR = None
 try:
@@ -35,7 +35,7 @@ _NET_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
 if CURL_ERROR:
     _NET_ERRORS = _NET_ERRORS + (CURL_ERROR,)
 
-# ── playwright: 无头浏览器执行 WAF 安全验证 + 浏览器内登录 ──
+# ── playwright: 无头浏览器执行 WAF 安全验证 + 全部业务请求 ──
 HAVE_PLAYWRIGHT = False
 try:
     from playwright.sync_api import sync_playwright
@@ -364,12 +364,13 @@ class Client:
         self._browser = None
         self._ctx = None
         self._page = None
+        # 登录成功后置 True: 所有业务请求走浏览器通道(与登录会话同源)
+        self.force_browser = False
         if HAVE_CFFI:
             self.s = cffi_requests.Session(impersonate="chrome")
-            log(f"[{self.user}] HTTP层: curl_cffi Chrome指纹模拟 ✓")
+            log(f"[{self.user}] HTTP层: curl_cffi Chrome指纹模拟 ✓ (备用)")
         else:
             self.s = requests.Session()
-            log(f"[{self.user}] HTTP层: requests(裸TLS) — yml 需安装 curl_cffi")
         self.s.headers.update({
             "User-Agent": UA,
             "Accept-Language": "zh-CN,zh;q=0.9",
@@ -378,6 +379,69 @@ class Client:
         if PROXY:
             self.s.proxies = {"http": PROXY, "https": PROXY}
             log(f"[{self.user}] 已启用代理: {PROXY}")
+
+    # ── cookies 在 HTTP 会话与浏览器之间双向搬运 ──
+
+    def _import_cookie(self, ck):
+        name = ck.get("name")
+        value = ck.get("value")
+        if not name:
+            return
+        dom = ck.get("domain") or ""
+        path = ck.get("path") or "/"
+        try:
+            self.s.cookies.set(name, value, domain=dom, path=path)
+            return
+        except Exception:
+            pass
+        try:
+            import http.cookiejar as _cj
+            c = _cj.Cookie(0, name, value, None, False,
+                           dom.lstrip(".") or "sexinsex.net",
+                           dom.startswith("."), path,
+                           bool(ck.get("secure")), None, None, {}, None)
+            self.s.cookies.jar.set_cookie(c)
+            return
+        except Exception:
+            pass
+        try:
+            self.s.cookies.set(name, value)
+        except Exception:
+            pass
+
+    def _sync_cookies_from_browser(self):
+        if self._ctx is None:
+            return
+        try:
+            for ck in self._ctx.cookies():
+                self._import_cookie(ck)
+        except Exception:
+            pass
+
+    def _cookies_for_browser(self):
+        """把 HTTP 会话 jar 里的 cookies 转成 playwright add_cookies 格式"""
+        out = []
+        try:
+            jar = getattr(self.s.cookies, "jar", None)
+            it = jar if jar is not None else self.s.cookies
+            for c in it:
+                name = getattr(c, "name", None)
+                value = getattr(c, "value", None)
+                if not name or value is None:
+                    continue
+                dom = getattr(c, "domain", "") or ""
+                path = getattr(c, "path", "/") or "/"
+                ck = {"name": name, "value": value, "path": path or "/"}
+                if dom:
+                    ck["domain"] = dom
+                else:
+                    ck["url"] = self.base + "/"
+                if getattr(c, "secure", False):
+                    ck["secure"] = True
+                out.append(ck)
+        except Exception:
+            pass
+        return out
 
     # ── 无头浏览器(懒启动, 常驻复用) ──
 
@@ -390,7 +454,19 @@ class Client:
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.launch(headless=True, args=["--no-sandbox"])
         self._ctx = self._browser.new_context(user_agent=UA, locale="zh-CN")
+        # 重启场景(如首签预登录后释放了浏览器): 把 HTTP 会话里的 cookies 灌回浏览器
+        cks = self._cookies_for_browser()
+        if cks:
+            try:
+                self._ctx.add_cookies(cks)
+                log(f"已向浏览器恢复 {len(cks)} 个 cookies")
+            except Exception as e:
+                log(f"浏览器恢复 cookies 失败(忽略): {e}")
         self._page = self._ctx.new_page()
+        try:
+            self._page.set_default_timeout(60000)
+        except Exception:
+            pass
         log("无头 Chromium 就绪 ✓")
 
     def close_browser(self):
@@ -429,42 +505,6 @@ class Client:
                 time.sleep(1)
         return False
 
-    def _import_cookie(self, ck):
-        name = ck.get("name")
-        value = ck.get("value")
-        if not name:
-            return
-        dom = ck.get("domain") or ""
-        path = ck.get("path") or "/"
-        try:
-            self.s.cookies.set(name, value, domain=dom, path=path)
-            return
-        except Exception:
-            pass
-        try:
-            import http.cookiejar as _cj
-            c = _cj.Cookie(0, name, value, None, False,
-                           dom.lstrip(".") or "sexinsex.net",
-                           dom.startswith("."), path,
-                           bool(ck.get("secure")), None, None, {}, None)
-            self.s.cookies.jar.set_cookie(c)
-            return
-        except Exception:
-            pass
-        try:
-            self.s.cookies.set(name, value)
-        except Exception:
-            pass
-
-    def _sync_cookies_from_browser(self):
-        if self._ctx is None:
-            return
-        try:
-            for ck in self._ctx.cookies():
-                self._import_cookie(ck)
-        except Exception:
-            pass
-
     def _pass_challenge(self, url):
         if not HAVE_PLAYWRIGHT:
             logger.error("检测到安全验证挑战, 但 yml 未安装 playwright, 无法自动过盾")
@@ -488,34 +528,37 @@ class Client:
         return passed and len(cookies) > 0
 
     def _browser_fetch(self, url, method="GET", body="", extra_headers=None):
-        """在真实浏览器上下文里用 fetch 执行请求(自带盾 cookie + 真浏览器指纹)。
+        """在真实浏览器上下文里用 fetch 执行请求(与登录会话同源, 自带盾 cookie + 真指纹)。
         body 必须是已按 GBK percent-encode 的 ASCII 字符串。"""
         self._ensure_browser()
         cur = self._page.url or ""
         if not cur.startswith("http"):
-            self._page.goto(self.base + "/index.php", wait_until="domcontentloaded", timeout=60000)
+            self._page.goto(self.base + "/index.php",
+                            wait_until="domcontentloaded", timeout=60000)
             self._wait_challenge_passed()
         referer = ""
         if extra_headers:
             referer = extra_headers.get("Referer") or extra_headers.get("referer") or ""
         js = """async ({u, m, b, ref}) => {
-            const opt = {method: m, credentials: 'include', redirect: 'follow',
-                         headers: {'Content-Type': 'application/x-www-form-urlencoded'}};
+            const opt = {method: m, credentials: 'include', redirect: 'follow'};
+            const headers = {};
+            if (m === 'POST') { headers['Content-Type'] = 'application/x-www-form-urlencoded'; opt.body = b; }
             if (ref) opt.referrer = ref;
-            if (m === 'POST') opt.body = b;
+            opt.headers = headers;
             const r = await fetch(u, opt);
             const buf = await r.arrayBuffer();
             return {status: r.status, text: new TextDecoder('gbk').decode(buf)};
         }"""
+        log(f">> [{self.user}] [浏览器] {method} {url}")
         out = self._page.evaluate(js, {"u": url, "m": method, "b": body, "ref": referer})
         status, text = out["status"], out["text"]
-        log(f"<< [浏览器fetch] {method} {url} -> HTTP {status} ({len(text)} 字符)")
-        # fetch 若命中挑战页: 导航首页重新过盾再试一次
+        log(f"<< [浏览器fetch] HTTP {status} ({len(text)} 字符)")
+        # fetch 若命中挑战页: 导航站点重新过盾后再试一次
         if looks_like_challenge(text):
             log("浏览器 fetch 命中挑战页, 导航站点重新过盾后重试 ...")
-            self._page.goto(self.base + "/index.php", wait_until="domcontentloaded", timeout=60000)
+            self._page.goto(self.base + "/index.php",
+                            wait_until="domcontentloaded", timeout=60000)
             if self._wait_challenge_passed():
-                self._sync_cookies_from_browser()
                 out = self._page.evaluate(js, {"u": url, "m": method, "b": body, "ref": referer})
                 status, text = out["status"], out["text"]
                 log(f"<< [浏览器fetch重试] HTTP {status} ({len(text)} 字符)")
@@ -537,13 +580,13 @@ class Client:
                 raw = page.content()
                 logger.error(f"[{self.user}] 盾未放行, 页面内容: {raw[:1200]}")
                 raise RuntimeError("JS 安全验证未通过(45秒内盾未放行)")
-            # 等登录表单出现
             try:
                 page.wait_for_selector("#username", timeout=15000)
             except Exception:
                 cookies = self._ctx.cookies()
                 if any("auth" in str(c.get("name")).lower() for c in cookies):
                     self._sync_cookies_from_browser()
+                    self.force_browser = True
                     log(f"[{self.user}] 登录成功: 会话已有 auth cookie ✓")
                     return
                 logger.error(f"[{self.user}] 登录页未出现表单, 页面前 800 字: "
@@ -567,6 +610,7 @@ class Client:
             page.wait_for_load_state("domcontentloaded", timeout=30000)
             time.sleep(2)
             html = page.content()
+            # 只认真正的两步验证表单特征(页面上"双重身份验证"宣传横幅不算!)
             if self.needs_2fa(html):
                 if not self.totp_secret:
                     raise RuntimeError(f"论坛要求两步验证, 但未配置 SIS_TOTP_{self.idx}")
@@ -579,8 +623,9 @@ class Client:
             for ck in cookies:
                 self._import_cookie(ck)
             if any("auth" in str(c.get("name")).lower() for c in cookies):
+                self.force_browser = True
                 log(f"[{self.user}] 登录成功: 已获得 auth cookie ✓ "
-                    f"(共 {len(cookies)} 个 cookies 灌回 HTTP 会话)")
+                    f"(共 {len(cookies)} 个 cookies, 后续请求走浏览器通道)")
                 return
             msg = extract_message(html)
             tip = msg or re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()[:150]
@@ -591,7 +636,7 @@ class Client:
                 elif any(k in tip for k in ("尝试", "锁定")):
                     hint = "(错误次数过多被临时锁定)"
                 elif any(k in tip for k in ("提问", "回答")):
-                    hint = (f"(检查 SIS_QUESTION_{self.idx}/SIS_ANSWER_{self.idx})")
+                    hint = f"(检查 SIS_QUESTION_{self.idx}/SIS_ANSWER_{self.idx})"
             logger.error(f"[{self.user}] 浏览器登录未获 auth cookie, 页面提示: {tip}")
             raise RuntimeError("浏览器登录未获 auth cookie: " + (tip or "(论坛未返回提示)") + hint)
         raise RuntimeError("登录重试次数用尽")
@@ -639,7 +684,21 @@ class Client:
                 time.sleep(remain + 1.5)
         return False
 
-    # ── HTTP 会话基础 ──
+    # ── 2FA 检测: 只认真正的两步验证表单, 不认宣传横幅 ──
+
+    def needs_2fa(self, text):
+        tl = (text or "").lower()
+        return ("twofa" in tl or "totp" in tl)
+
+    def _totp_now(self, totp):
+        now = time.time() + self.server_offset
+        remain = totp.interval - (now % totp.interval)
+        if remain < 3:
+            time.sleep(remain + 1)
+            now = time.time() + self.server_offset
+        return totp.at(now)
+
+    # ── HTTP 会话基础(备用通道) ──
 
     def _url(self, path):
         return path if path.startswith("http") else urljoin(self.base + "/", path.lstrip("/"))
@@ -656,13 +715,11 @@ class Client:
         return out
 
     def _request(self, method, path, data=None, extra_headers=None):
+        """curl_cffi 备用通道(仅浏览器不可用时)"""
         url = self._url(path)
         last = None
-        attempt = 0
-        solves = 0
-        while attempt < RETRIES:
+        for attempt in range(1, RETRIES + 1):
             try:
-                attempt += 1
                 if attempt > 1:
                     wait = 5 * attempt
                     log(f"等待 {wait} 秒, 第 {attempt}/{RETRIES} 次尝试 ...")
@@ -676,51 +733,31 @@ class Client:
                     body = urlencode(self._enc(data or {}))
                     r = self.s.post(url, data=body, timeout=TIMEOUT, headers=extra_headers or {})
                 log(f"<< HTTP {r.status_code} ({len(r.content)} 字节)")
-                d = r.headers.get("Date")
-                if d and not self._offset_logged:
-                    try:
-                        self.server_offset = parsedate_to_datetime(d).timestamp() - time.time()
-                        self._offset_logged = True
-                        log(f"服务器时间与本地偏差: {self.server_offset:+.1f} 秒")
-                    except Exception:
-                        pass
                 text = gbk_text(r.content)
                 if looks_like_challenge(text):
-                    if solves >= 3:
-                        logger.error(f"[{self.user}] 过盾 {solves} 次后仍命中挑战页, 停止重试")
-                        return r, text
-                    solves += 1
                     if self._pass_challenge(url):
-                        attempt -= 1  # 过盾不消耗重试次数
-                        log("已通过安全验证, 重试原请求 ...")
                         continue
-                    return r, text
                 if r.status_code in (403, 503):
-                    log(f"HTTP {r.status_code}: curl_cffi 被盾拦, 降级为浏览器内请求 ...")
-                    break
+                    raise RuntimeError(f"HTTP {r.status_code} 被盾拦截: {url}")
                 return r, text
             except _NET_ERRORS as e:
                 last = e
                 logger.warning(f"网络异常(第 {attempt} 次): {type(e).__name__}: {e}")
-        # ── 兜底: 浏览器内 fetch ──
-        body = urlencode(self._enc(data or {})) if data else ""
-        try:
-            status, btext = self._browser_fetch(url, method, body, extra_headers)
-        except Exception as e:
-            logger.error(f"浏览器请求异常: {type(e).__name__}: {e}")
-            if last:
-                raise last
-            raise
-        if not status:
-            raise RuntimeError("curl_cffi 与浏览器请求均失败")
-        if looks_like_challenge(btext):
-            logger.error(f"[{self.user}] 浏览器请求仍命中挑战页, 前 300 字: {btext[:300]}")
-        return _BrowserResp(status, btext), btext
+        raise last
 
     def get(self, path, **kw):
+        url = self._url(path)
+        if self.force_browser:
+            status, text = self._browser_fetch(url, "GET", "", kw.get("headers") or {})
+            return _BrowserResp(status, text), text
         return self._request("GET", path, extra_headers=kw.get("headers"))
 
     def post(self, path, data, **kw):
+        url = self._url(path)
+        if self.force_browser:
+            body = urlencode(self._enc(data or {}))
+            status, text = self._browser_fetch(url, "POST", body, kw.get("headers") or {})
+            return _BrowserResp(status, text), text
         return self._request("POST", path, data=data, extra_headers=kw.get("headers"))
 
     def dump(self, name, content):
@@ -738,23 +775,6 @@ class Client:
             if "auth" in str(name).lower():
                 return True
         return False
-
-    def needs_2fa(self, text):
-        tl = text.lower()
-        if "twofa" in tl or "totp" in tl:
-            return True
-        for k in ("两步验证", "二步验证", "动态码", "动态密码", "验证并登录", "谷歌验证", "身份验证", "验证器"):
-            if k in text:
-                return True
-        return False
-
-    def _totp_now(self, totp):
-        now = time.time() + self.server_offset
-        remain = totp.interval - (now % totp.interval)
-        if remain < 3:
-            time.sleep(remain + 1)
-            now = time.time() + self.server_offset
-        return totp.at(now)
 
     # ─────────────── 普通打卡 ───────────────
 
@@ -805,7 +825,7 @@ class Client:
             data = dict(form["fields"])
             data.update(form["submits"])
             data["formhash"] = fh
-            log(f"[{self.user}] 提交第 {seq} 次打卡 -> POST {action}")
+            log(f"[{self.user}] 提交第 {seq} 次打卡 -> POST {action} (formhash={fh})")
             r, resp = self.post(action, data, headers={"Referer": self.base + "/mycheckin.php"})
             self.dump("last_punch_response", r.content)
             msg = extract_message(resp)
@@ -938,7 +958,7 @@ def main():
             if c is None:
                 entry["login"] = "失败:" + _short(last_err or "未知")
             else:
-                # 预登录完成后释放浏览器, cookies 已在 HTTP 会话中
+                # 预登录后释放浏览器; cookies 已同步到 HTTP 会话, 打卡时会自动恢复到新浏览器
                 c.close_browser()
             entries.append((entry, c))
             results.append(entry)
