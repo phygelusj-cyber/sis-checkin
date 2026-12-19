@@ -67,4 +67,5 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install requests pyotp curl_cffi
+      - run: playwright install --with-deps chromium
       - run: python checkin.py
